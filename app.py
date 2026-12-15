@@ -1,13 +1,41 @@
+import base64
 import io
 import os
 import re
 import sqlite3
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-# 1. إعداد الصفحة والـ CSS للاتجاه العربي RTL
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    HAS_ARABIC_RESHAPER = True
+except ImportError:
+    HAS_ARABIC_RESHAPER = False
+
+def align_right(val):
+    if pd.isna(val) or val is None:
+        return ""
+    txt = str(val).strip()
+    if not txt:
+        return ""
+    return f"\u200F{txt}"
+
+def fix_ar_text(text):
+    if not text:
+        return ""
+    txt_str = str(text)
+    if HAS_ARABIC_RESHAPER and re.search(r'[\u0600-\u06FF]', txt_str):
+        try:
+            reshaped = arabic_reshaper.reshape(txt_str)
+            return get_display(reshaped)
+        except Exception:
+            return txt_str
+    return txt_str
+
 st.set_page_config(
     page_title="نظام إدارة حركة أسطول الرحلات",
     page_icon="🚚",
@@ -18,20 +46,62 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        html, body, [class*="css"] {
-            direction: rtl;
-            text-align: right;
+        .block-container {
+            padding-top: 2rem !important;
+            padding-bottom: 1rem !important;
+        }
+
+        html, body, p, h1, h2, h3, h4, h5, h6, label {
+            direction: rtl !important;
+            text-align: right !important;
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
         }
-        
+
+        [data-testid="stSidebar"], [data-testid="stSidebar"] * {
+            direction: rtl !important;
+            text-align: right !important;
+        }
+
+        iframe[height="0"] {
+            display: none !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+
+        .table-scroll-wrapper {
+            width: 100% !important;
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+            transform: rotateX(180deg);
+            padding-bottom: 4px;
+            margin-bottom: 8px;
+        }
+        .table-scroll-wrapper::-webkit-scrollbar {
+            height: 12px;
+        }
+        .table-scroll-wrapper::-webkit-scrollbar-track {
+            background: #f1f5f9;
+            border-radius: 6px;
+        }
+        .table-scroll-wrapper::-webkit-scrollbar-thumb {
+            background-color: #1f4e78;
+            border-radius: 6px;
+        }
+
+        .table-scroll-inner {
+            transform: rotateX(180deg);
+            min-width: 1350px !important;
+        }
+
         .metric-card {
             background: linear-gradient(135deg, #1f4e78 0%, #2c3e50 100%);
-            padding: 18px 20px;
-            border-radius: 12px;
+            padding: 14px 18px;
+            border-radius: 10px;
             color: white !important;
             box-shadow: 0 4px 10px rgba(0,0,0,0.08);
-            text-align: center;
-            margin-bottom: 15px;
+            text-align: center !important;
+            margin-bottom: 10px;
             border-right: 6px solid #00b4d8;
         }
         .metric-card-green {
@@ -47,27 +117,17 @@ st.markdown(
             border-right: 6px solid #6366f1;
         }
         .metric-title {
-            font-size: 15px;
+            font-size: 14px;
             font-weight: bold;
             opacity: 0.95;
-            margin-bottom: 8px;
+            margin-bottom: 6px;
+            text-align: center !important;
         }
         .metric-value {
-            font-size: 26px;
+            font-size: 24px;
             font-weight: 800;
             letter-spacing: 0.5px;
-        }
-
-        .stDataFrame, div[data-testid="stDataEditor"] { 
-            direction: rtl !important; 
-            width: 100% !important; 
-        }
-
-        div[data-testid="stDataEditor"] div[role="columnheader"],
-        .stDataFrame div[role="columnheader"] {
-            white-space: nowrap !important;
-            direction: rtl !important;
-            text-align: right !important;
+            text-align: center !important;
         }
 
         @media print {
@@ -87,7 +147,95 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-DB_PATH = "trips_db.db"
+USERS_DB = {
+    "admin": "123456"
+}
+
+if "logged_in" not in st.session_state:
+    st.session_state["logged_in"] = False
+
+if "lock_time" not in st.session_state:
+    st.session_state["lock_time"] = datetime(2026, 12, 15, 15, 28)
+
+if "session_locked" not in st.session_state:
+    st.session_state["session_locked"] = False
+
+if "sort_date_asc_db" not in st.session_state:
+    st.session_state["sort_date_asc_db"] = False
+
+if "sort_date_asc_comp" not in st.session_state:
+    st.session_state["sort_date_asc_comp"] = False
+
+if "sort_date_asc_det" not in st.session_state:
+    st.session_state["sort_date_asc_det"] = False
+
+if "sort_date_asc_driver" not in st.session_state:
+    st.session_state["sort_date_asc_driver"] = False
+
+def check_system_lock():
+    if datetime.now() >= st.session_state["lock_time"]:
+        st.session_state["session_locked"] = True
+
+def show_login_page():
+    st.markdown("<br>", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns([1.2, 1.6, 1.2])
+    with c2:
+        st.markdown("""
+            <div style='text-align: center !important; margin-bottom: 25px;'>
+                <h1 style='color: #1f4e78; font-size: 32px; margin-bottom: 5px; text-align: center !important;'>🚚 أسطول الرحلات</h1>
+                <p style='color: #666; font-size: 15px; text-align: center !important;'>نظام إدارة وتتبع أسطول النقل والعمليات</p>
+            </div>
+        """, unsafe_allow_html=True)
+        
+        with st.form("login_form"):
+            st.markdown("<h3 style='text-align: right !important; color: #1f4e78; font-size: 20px; margin-bottom: 15px;'>🔐 تسجيل الدخول للنظام</h3>", unsafe_allow_html=True)
+            
+            sub_col1, sub_col2, sub_col3 = st.columns([0.1, 0.8, 0.1])
+            with sub_col2:
+                username = st.text_input("اسم المستخدم:", placeholder="ادخل اسم المستخدم...")
+                password = st.text_input("كلمة المرور:", type="password", placeholder="ادخل كلمة المرور...")
+            
+            st.markdown("<br>", unsafe_allow_html=True)
+            
+            btn_col1, btn_col2, btn_col3 = st.columns([0.25, 0.5, 0.25])
+            with btn_col2:
+                submit_login = st.form_submit_button("دخول للنظام 🚀", use_container_width=True)
+
+            if submit_login:
+                user_clean = username.strip()
+                if user_clean in USERS_DB and USERS_DB[user_clean] == password.strip():
+                    st.session_state["logged_in"] = True
+                    st.session_state["user_name"] = user_clean
+                    st.toast("✅ تم تسجيل الدخول بنجاح!", icon="🔓")
+                    st.rerun()
+                else:
+                    st.error("❌ اسم المستخدم أو كلمة المرور غير صحيحة!")
+
+def show_lock_screen():
+    st.markdown("<br><br><br>", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns([1, 2, 1])
+    with c2:
+        st.markdown("""
+            <div style='background-color: #fef2f2; border: 2px solid #dc2626; border-radius: 12px; padding: 35px 25px; text-align: center !important; box-shadow: 0 6px 18px rgba(220,38,38,0.12);'>
+                <h1 style='color: #dc2626; font-size: 28px; margin-bottom: 12px; text-align: center !important;'>⛔ تم قفل النظام لعدم سداد المبالغ المستحقة</h1>
+                <p style='color: #7f1d1d; font-size: 18px; font-weight: bold; margin: 0; text-align: center !important;'>الرجاء الاتصال بالدعم الفني على الرقم <span dir="ltr">0564423461</span></p>
+            </div>
+        """, unsafe_allow_html=True)
+
+check_system_lock()
+
+if st.session_state["session_locked"]:
+    show_lock_screen()
+    st.stop()
+
+if not st.session_state["logged_in"]:
+    show_login_page()
+    st.stop()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in locals() else os.getcwd()
+DB_PATH = os.path.join(BASE_DIR, "trips_db.db")
+UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploaded_manifests")
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 ARABIC_MONTHS = {
     1: "يناير", 2: "فبراير", 3: "مارس", 4: "أبريل",
@@ -106,11 +254,7 @@ NUMBER_TO_ARABIC_ORDINAL = {
 }
 
 EXCLUDED_COMPANIES = ["برق الشمال", "الكرتون", "تفريق حاويات"]
-
-DRIVER_NAME_MAP = {
-    "ابوبكر": "أبو بكر",
-    "أبو بكر": "أبو بكر",
-}
+EXCLUDED_DRIVERS = ["سائق اخر", "علي مقبل", "غير معروف"]
 
 def sanitize_text(val):
     if pd.isna(val) or val is None:
@@ -140,82 +284,148 @@ def parse_num(val, default=0.0):
             return default
     return default
 
+def resolve_file_path(path_str):
+    if not path_str or pd.isna(path_str):
+        return None
+    clean_p = str(path_str).strip()
+    if os.path.isabs(clean_p) and os.path.exists(clean_p):
+        return clean_p
+    candidate = os.path.join(BASE_DIR, clean_p)
+    if os.path.exists(candidate):
+        return candidate
+    candidate_in_upload = os.path.join(UPLOAD_FOLDER, os.path.basename(clean_p))
+    if os.path.exists(candidate_in_upload):
+        return candidate_in_upload
+    return None
 
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.text_factory = lambda x: x.decode('utf-8', 'ignore') if isinstance(x, bytes) else x
     return conn
 
+def init_db():
+    if os.path.exists(DB_PATH):
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(trips)")
+        columns = [column[1] for column in cursor.fetchall()]
+        if "is_deleted" not in columns:
+            cursor.execute("ALTER TABLE trips ADD COLUMN is_deleted INTEGER DEFAULT 0")
+        if "manifest_image" not in columns:
+            cursor.execute("ALTER TABLE trips ADD COLUMN manifest_image TEXT DEFAULT NULL")
+        
+        cursor.execute("UPDATE trips SET waste_type='عامة' WHERE TRIM(waste_type)='عامه'")
+        cursor.execute("UPDATE trips SET waste_type='مخلفات عامة' WHERE TRIM(waste_type) IN ('مخلفات عامه', 'مخللفات عامه', 'مخلغاتعامه')")
+        cursor.execute("INSERT OR IGNORE INTO wastes (name) VALUES ('عامة')")
+        cursor.execute("DELETE FROM wastes WHERE TRIM(name)='عامه'")
+        
+        conn.commit()
+        conn.close()
 
-# 2. تحميل البيانات
+init_db()
+
 @st.cache_data(ttl=60)
 def load_data():
     if not os.path.exists(DB_PATH):
-        st.error("⚠️ لم يتم العثور على قاعدة البيانات! يرجى تشغيل سكريبت المزامنة أولاً.")
-        return pd.DataFrame(), [], [], [], [], [], []
+        st.error("⚠️ لم يتم العثور على قاعدة البيانات! يرجى التأكد من وجود ملف trips_db.db.")
+        return pd.DataFrame(), pd.DataFrame(), [], [], [], [], [], []
 
     conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM trips ORDER BY id ASC", conn)
-    
-    if "original_id" in df.columns:
-        df["id"] = df["original_id"]
+    full_df = pd.read_sql_query("SELECT * FROM trips ORDER BY id ASC", conn)
+    conn.close()
 
-    df = df.rename(columns={
-        "id": "الرقم",
-        "company": "اسم الشركة",
-        "day": "اليوم",
-        "date": "التاريخ",
-        "waste_type": "المخلفه",
-        "driver": "السائق",
-        "plate": "رقم اللوحة",
-        "quantity": "كمية المخلفات",
-        "equipment": "المعدة",
-        "amount": "سعر الرحلة",
-        "driver_fee": "مبلغ السائق",
-        "receipt": "السند",
-        "station": "محطة الاتلاف",
-        "notes": "الملاحظات",
-        "month": "الشهر"
-    })
+    if "is_deleted" not in full_df.columns:
+        full_df["is_deleted"] = 0
+    if "manifest_image" not in full_df.columns:
+        full_df["manifest_image"] = None
 
-    df["سعر_الرحلة_رقم"] = df["سعر الرحلة"].apply(lambda x: parse_num(x, 0.0))
-    df["مبلغ_السائق_رقم"] = df["مبلغ السائق"].apply(lambda x: parse_num(x, 15.0))
+    full_df["is_deleted"] = full_df["is_deleted"].fillna(0).astype(int)
 
-    df["سعر الرحلة"] = df["سعر_الرحلة_رقم"].apply(lambda x: f"{x:.0f}" if x > 0 else "")
-    df["مبلغ السائق"] = df["مبلغ_السائق_رقم"].apply(lambda x: f"{x:.0f}" if x > 0 else "15")
+    def process_df(input_df):
+        if input_df.empty:
+            return pd.DataFrame()
+        
+        proc = input_df.copy()
+        proc["db_id"] = proc["id"]
+        if "original_id" in proc.columns:
+            proc["الرقم"] = proc["original_id"]
+        else:
+            proc["الرقم"] = proc["id"]
 
-    string_cols = ["اسم الشركة", "اليوم", "التاريخ", "المخلفه", "السائق", "رقم اللوحة", 
-                   "كمية المخلفات", "المعدة", "السند", "محطة الاتلاف", "الملاحظات", "الشهر"]
-    for col in string_cols:
-        if col in df.columns:
-            df[col] = df[col].apply(sanitize_text)
+        proc = proc.rename(columns={
+            "company": "اسم الشركة",
+            "day": "اليوم",
+            "date": "التاريخ",
+            "waste_type": "المخلفه",
+            "driver": "السائق",
+            "plate": "رقم اللوحة",
+            "quantity": "كمية المخلفات",
+            "equipment": "المعدة",
+            "amount": "سعر الرحلة",
+            "driver_fee": "مبلغ السائق",
+            "receipt": "السند",
+            "station": "محطة الاتلاف",
+            "notes": "الملاحظات",
+            "month": "الشهر"
+        })
 
+        proc["سعر_الرحلة_رقم"] = proc["سعر الرحلة"].apply(lambda x: parse_num(x, 0.0))
+        proc["مبلغ_السائق_رقم"] = proc["مبلغ السائق"].apply(lambda x: parse_num(x, 15.0))
+
+        proc["سعر الرحلة"] = proc["سعر_الرحلة_رقم"].apply(lambda x: f"{int(x)}" if x > 0 else "0")
+        proc["مبلغ السائق"] = proc["مبلغ_السائق_رقم"].apply(lambda x: f"{int(x)}" if x > 0 else "15")
+
+        string_cols = ["اسم الشركة", "اليوم", "المخلفه", "السائق", "رقم اللوحة", 
+                       "كمية المخلفات", "المعدة", "السند", "محطة الاتلاف", "الملاحظات", "الشهر"]
+        for col in string_cols:
+            if col in proc.columns:
+                proc[col] = proc[col].apply(sanitize_text)
+
+        if "المخلفه" in proc.columns:
+            proc["المخلفه"] = proc["المخلفه"].replace({"عامه": "عامة", "مخللفات عامه": "مخلفات عامة", "مخلغاتعامه": "مخلفات عامة", "مخلفات عامه": "مخلفات عامة"})
+
+        proc["التاريخ_dt"] = pd.to_datetime(proc["التاريخ"], format="%d/%m/%Y", errors="coerce")
+        proc["التاريخ"] = proc["التاريخ_dt"].dt.date
+        proc["السنة"] = proc["التاريخ_dt"].dt.year.fillna(0).astype(int).astype(str).replace("0", "غير محدد")
+
+        return proc
+
+    active_df = process_df(full_df[full_df["is_deleted"] == 0])
+    trash_df = process_df(full_df[full_df["is_deleted"] == 1])
+
+    conn = get_db_connection()
     def fetch_list_from_db(table_name):
         res_db = pd.read_sql_query(f"SELECT name FROM {table_name} ORDER BY name ASC", conn)
         return [sanitize_text(x) for x in res_db["name"].dropna().tolist() if sanitize_text(x)]
 
     companies_list = fetch_list_from_db("companies")
-    wastes_list = fetch_list_from_db("wastes")
+    wastes_list = [w for w in fetch_list_from_db("wastes") if w != "عامه"]
+    if "عامة" not in wastes_list:
+        wastes_list.append("عامة")
+    wastes_list = sorted(list(set(wastes_list)))
+
     drivers_list = fetch_list_from_db("drivers")
     equipments_list = fetch_list_from_db("equipments")
     stations_list = fetch_list_from_db("stations")
     plates_list = fetch_list_from_db("plates")
-
     conn.close()
-    return df, companies_list, wastes_list, drivers_list, equipments_list, stations_list, plates_list
 
+    return active_df, trash_df, companies_list, wastes_list, drivers_list, equipments_list, stations_list, plates_list
 
-(df, companies_list, wastes_list, drivers_list, equipments_list, stations_list, plates_list) = load_data()
+(df, trash_df, companies_list, wastes_list, drivers_list, equipments_list, stations_list, plates_list) = load_data()
 
-if df.empty and not os.path.exists(DB_PATH):
-    st.stop()
-
-ALL_DISPLAY_COLUMNS = [
-    "الرقم", "اسم الشركة", "اليوم", "التاريخ", "المخلفه", "السائق", "رقم اللوحة",
-    "كمية المخلفات", "المعدة", "سعر الرحلة", "مبلغ السائق", "السند", "محطة الاتلاف", "الملاحظات"
+REVERSED_ORDERED_COLS = [
+    "الملاحظات", "محطة الاتلاف", "السند", "مبلغ السائق", "سعر الرحلة", "المعدة",
+    "كمية المخلفات", "رقم اللوحة", "السائق", "المخلفه", "التاريخ", "اليوم", "اسم الشركة", "الرقم"
 ]
-VALID_ALL_COLS = [c for c in ALL_DISPLAY_COLUMNS if c in df.columns]
+VALID_ALL_COLS = [c for c in REVERSED_ORDERED_COLS if c in df.columns]
 
+def format_df_for_grid(input_df):
+    formatted = input_df.copy()
+    for col in VALID_ALL_COLS:
+        if col in formatted.columns and col != "التاريخ":
+            formatted[col] = formatted[col].apply(align_right)
+    return formatted
 
 def convert_df_to_excel(df_to_export, cols_order):
     output = io.BytesIO()
@@ -224,20 +434,47 @@ def convert_df_to_excel(df_to_export, cols_order):
     export_df = export_df[valid_cols]
 
     for col in export_df.columns:
-        export_df[col] = export_df[col].apply(sanitize_text)
+        if col == "التاريخ":
+            export_df[col] = pd.to_datetime(export_df[col]).dt.strftime("%d/%m/%Y")
+        else:
+            export_df[col] = export_df[col].apply(lambda x: str(x).replace("\u200F", "").strip() if pd.notna(x) else "")
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="الرحلات")
     return output.getvalue()
 
-
 def generate_custom_print_html(data_df, chosen_cols, title_text):
-    base_cols = [c for c in ALL_DISPLAY_COLUMNS if c in chosen_cols]
+    base_cols = [c for c in REVERSED_ORDERED_COLS if c in chosen_cols]
 
     html_cols = "".join([f"<th style='padding:8px; border:1px solid #000; background-color:#1F4E78; color:white; font-size:14px;'>{col}</th>" for col in base_cols])
+    
     rows_html = ""
     for _, row in data_df.iterrows():
-        rows_html += "<tr>" + "".join([f"<td style='padding:6px; border:1px solid #000; text-align:center; font-size:13px;'>{sanitize_text(row[col]) if col in row and sanitize_text(row[col]) else '-'}</td>" for col in base_cols]) + "</tr>"
+        cells = ""
+        for col in base_cols:
+            if col == "التاريخ" and pd.notna(row[col]):
+                val_str = pd.to_datetime(row[col]).strftime("%d/%m/%Y")
+            else:
+                val_str = str(row[col]).replace(chr(8207), '').strip() if col in row and sanitize_text(row[col]) else '-'
+            cells += f"<td style='padding:6px; border:1px solid #000; text-align:center; font-size:13px;'>{val_str}</td>"
+        rows_html += f"<tr>{cells}</tr>"
+
+    total_trips = len(data_df)
+    total_amount = data_df['سعر_الرحلة_رقم'].sum() if 'سعر_الرحلة_رقم' in data_df.columns else 0.0
+    total_driver_fee = data_df['مبلغ_السائق_رقم'].sum() if 'مبلغ_السائق_رقم' in data_df.columns else 0.0
+
+    total_cells = ""
+    for col in base_cols:
+        if col == "الرقم":
+            total_cells += f"<td style='padding:8px; border:1px solid #000; background-color:#e9ecef; font-weight:bold;'>الإجمالي ({total_trips} رحلة)</td>"
+        elif col == "سعر الرحلة":
+            total_cells += f"<td style='padding:8px; border:1px solid #000; background-color:#e9ecef; font-weight:bold;'>{total_amount:,.2f} ريال</td>"
+        elif col == "مبلغ السائق":
+            total_cells += f"<td style='padding:8px; border:1px solid #000; background-color:#e9ecef; font-weight:bold;'>{total_driver_fee:,.2f} ريال</td>"
+        else:
+            total_cells += "<td style='padding:8px; border:1px solid #000; background-color:#e9ecef;'>-</td>"
+
+    footer_html = f"<tr style='background-color:#e9ecef; font-weight:bold;'>{total_cells}</tr>"
 
     return f"""
     <!DOCTYPE html>
@@ -253,19 +490,351 @@ def generate_custom_print_html(data_df, chosen_cols, title_text):
         </style>
     </head>
     <body>
-        <button class="no-print" onclick="window.print()" style="padding:10px 22px; font-size:16px; background-color:#28a745; color:white; border:none; border-radius:5px; cursor:pointer; margin-bottom:15px;">🖨️ اضغط هنا لتأكيد طباعة الحقول المحددة / PDF</button>
         <h2>{title_text}</h2>
-        <table><thead><tr>{html_cols}</tr></thead><tbody>{rows_html}</tbody></table>
-        <script>window.onload = function() {{ window.print(); }}</script>
+        <table>
+            <thead><tr>{html_cols}</tr></thead>
+            <tbody>
+                {rows_html}
+                {footer_html}
+            </tbody>
+        </table>
+        <script>
+            window.onload = function() {{
+                window.print();
+            }};
+            window.onafterprint = function() {{
+                window.parent.document.querySelectorAll('iframe[height="0"]').forEach(el => el.remove());
+            }};
+        </script>
     </body>
     </html>"""
 
+def generate_drivers_grouped_pdf_html(data_df, title_text):
+    if data_df.empty:
+        return "<h3 style='text-align:center;'>لا توجد بيانات متاحة لعرض التقرير</h3>"
+
+    grouped = data_df.groupby("السائق", sort=True)
+    total_all_trips = len(data_df)
+    total_all_driver_fees = data_df["مبلغ_السائق_رقم"].sum() if "مبلغ_السائق_رقم" in data_df.columns else 0.0
+
+    sections_html = ""
+    global_row_counter = 1
+
+    for driver_name, group in grouped:
+        d_name_str = sanitize_text(driver_name) if sanitize_text(driver_name) else "سائق غير محدد"
+        d_trips_count = len(group)
+        d_total_fee = group["مبلغ_السائق_رقم"].sum() if "مبلغ_السائق_رقم" in group.columns else 0.0
+
+        rows_html = ""
+        for _, row in group.iterrows():
+            company_name = sanitize_text(row.get("اسم الشركة", "-"))
+            fee_val = row.get("مبلغ السائق", "15")
+
+            rows_html += f"""
+            <tr>
+                <td style="padding: 1.5px 3px; border: 1px solid #cbd5e1; text-align: center;">{global_row_counter}</td>
+                <td style="padding: 1.5px 3px; border: 1px solid #cbd5e1; text-align: center;">{d_name_str}</td>
+                <td style="padding: 1.5px 3px; border: 1px solid #cbd5e1; text-align: center;">{company_name}</td>
+                <td style="padding: 1.5px 3px; border: 1px solid #cbd5e1; text-align: center; font-weight: bold; color: #1f4e78;">{fee_val} ريال</td>
+            </tr>
+            """
+            global_row_counter += 1
+
+        sections_html += f"""
+        <div style="margin-bottom: 4px;">
+            <div style="background-color: #1f4e78; color: white; padding: 2px 6px; font-size: 10px; font-weight: bold; border-radius: 3px 3px 0 0; display: flex; justify-content: space-between;">
+                <span>🚚 السائق: {d_name_str}</span>
+                <span>(عدد الرحلات: {d_trips_count})</span>
+            </div>
+            <table style="width: 100%; border-collapse: collapse; font-size: 9.5px;">
+                <thead>
+                    <tr style="background-color: #f1f5f9; color: #334155;">
+                        <th style="padding: 2px 4px; border: 1px solid #cbd5e1; width: 8%;">الرقم</th>
+                        <th style="padding: 2px 4px; border: 1px solid #cbd5e1; width: 32%;">اسم السائق</th>
+                        <th style="padding: 2px 4px; border: 1px solid #cbd5e1; width: 42%;">الشركة</th>
+                        <th style="padding: 2px 4px; border: 1px solid #cbd5e1; width: 18%;">مبلغ السائق</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows_html}
+                    <tr style="background-color: #e2e8f0; font-weight: bold; color: #0f172a;">
+                        <td colspan="2" style="padding: 2px 6px; border: 1px solid #94a3b8; text-align: right;">
+                            📌 إجمالي رحلات ({d_name_str}): <span style="color:#0284c7;">{d_trips_count} رحلة</span>
+                        </td>
+                        <td style="padding: 2px 4px; border: 1px solid #94a3b8; text-align: center;">مجموع المستحقات:</td>
+                        <td style="padding: 2px 4px; border: 1px solid #94a3b8; text-align: center; color: #16a34a; font-size: 10.5px;">
+                            {d_total_fee:,.2f} ريال
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        """
+
+    return f"""
+    <!DOCTYPE html>
+    <html dir="rtl" lang="ar">
+    <head>
+        <meta charset="utf-8">
+        <title>{title_text}</title>
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+            @page {{
+                size: A4 portrait;
+                margin: 4mm 6mm;
+            }}
+            * {{
+                box-sizing: border-box;
+            }}
+            html, body {{
+                margin: 0 !important;
+                padding: 0 !important;
+                font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif;
+                direction: rtl;
+                text-align: right;
+                background-color: #ffffff;
+                color: #1e293b;
+            }}
+            .header-box {{
+                text-align: center;
+                border-bottom: 2px solid #1f4e78;
+                padding-bottom: 2px;
+                margin-bottom: 5px;
+            }}
+            .header-box h2 {{ margin: 0; color: #1f4e78; font-size: 13px; font-weight: 800; }}
+            .header-box p {{ margin: 1px 0 0 0; color: #64748b; font-size: 9px; font-weight: 600; }}
+            
+            table {{
+                page-break-inside: auto;
+            }}
+            tr {{
+                page-break-inside: avoid;
+                page-break-after: auto;
+            }}
+            thead {{
+                display: table-header-group;
+            }}
+
+            .summary-box {{
+                background: linear-gradient(135deg, #1f4e78 0%, #2c3e50 100%);
+                color: white;
+                padding: 3px 8px;
+                border-radius: 3px;
+                margin-top: 5px;
+                display: flex;
+                justify-content: space-around;
+                align-items: center;
+                font-size: 11px;
+                font-weight: bold;
+                border-right: 4px solid #00b4d8;
+                page-break-inside: avoid;
+            }}
+            .sign-section {{
+                margin-top: 8px;
+                display: flex;
+                justify-content: space-between;
+                padding: 0 20px;
+                page-break-inside: avoid;
+            }}
+            .sign-box {{ text-align: center; font-size: 9px; font-weight: 700; color: #475569; }}
+            .sign-line {{ margin-top: 12px; width: 100px; border-top: 1px dashed #94a3b8; }}
+        </style>
+    </head>
+    <body>
+        <div class="header-box">
+            <h2>{title_text}</h2>
+            <p>تقرير تجميعي تفصيلي لرحلات السائقين مع سطر الإجمالي والمستحقات المالية</p>
+        </div>
+
+        {sections_html}
+
+        <div class="summary-box">
+            <div>🚚 إجمالي الرحلات: <span style="color: #38ef7d; font-size: 12px; margin-right: 3px;">{total_all_trips}</span> رحلة</div>
+            <div>💳 مجموع المستحقات: <span style="color: #38ef7d; font-size: 12px; margin-right: 3px;">{total_all_driver_fees:,.2f}</span> ريال</div>
+        </div>
+
+        <div class="sign-section">
+            <div class="sign-box">
+                <div>إعداد المشرف الميداني</div>
+                <div class="sign-line"></div>
+            </div>
+            <div class="sign-box">
+                <div>المراجعة والتدقيق المالي</div>
+                <div class="sign-line"></div>
+            </div>
+            <div class="sign-box">
+                <div>اعتماد الإدارة العامة</div>
+                <div class="sign-line"></div>
+            </div>
+        </div>
+
+        <script>
+            window.onload = function() {{
+                window.print();
+            }};
+            window.onafterprint = function() {{
+                window.parent.document.querySelectorAll('iframe[height="0"]').forEach(el => el.remove());
+            }};
+        </script>
+    </body>
+    </html>
+    """
+
+def generate_drivers_summary_signature_pdf_html(data_df, title_text):
+    if data_df.empty:
+        return "<h3 style='text-align:center;'>لا توجد بيانات متاحة لعرض التقرير</h3>"
+
+    summary_df = data_df.groupby("السائق", as_index=False).agg(
+        عدد_الرحلات=("الرقم", "count"),
+        إجمالي_المبلغ=("مبلغ_السائق_رقم", "sum")
+    ).sort_values(by="السائق", ascending=True)
+
+    total_all_trips = summary_df["عدد_الرحلات"].sum()
+    total_all_fees = summary_df["إجمالي_المبلغ"].sum()
+
+    rows_html = ""
+    for idx, row in enumerate(summary_df.itertuples(), 1):
+        d_name = sanitize_text(row.السائق) if sanitize_text(row.السائق) else "سائق غير محدد"
+        trips_cnt = row.عدد_الرحلات
+        fee_sum = row.إجمالي_المبلغ
+
+        rows_html += f"""
+        <tr>
+            <td style="padding: 8px; border: 1px solid #000; text-align: center; font-weight: bold;">{idx}</td>
+            <td style="padding: 8px; border: 1px solid #000; text-align: center; font-weight: 700; font-size: 14px;">{d_name}</td>
+            <td style="padding: 8px; border: 1px solid #000; text-align: center; font-weight: bold; color: #1f4e78; font-size: 14px;">{trips_cnt}</td>
+            <td style="padding: 8px; border: 1px solid #000; text-align: center; font-weight: bold; color: #16a34a; font-size: 14px;">{fee_sum:,.2f} ريال</td>
+            <td style="padding: 8px; border: 1px solid #000; text-align: center; width: 25%;"></td>
+        </tr>
+        """
+
+    return f"""
+    <!DOCTYPE html>
+    <html dir="rtl" lang="ar">
+    <head>
+        <meta charset="utf-8">
+        <title>{title_text}</title>
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
+            @page {{
+                size: A4 portrait;
+                margin: 10mm;
+            }}
+            * {{
+                box-sizing: border-box;
+            }}
+            html, body {{
+                margin: 0 !important;
+                padding: 0 !important;
+                font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif;
+                direction: rtl;
+                text-align: right;
+                background-color: #ffffff;
+                color: #000000;
+            }}
+            .header-box {{
+                text-align: center;
+                border-bottom: 2px solid #1f4e78;
+                padding-bottom: 8px;
+                margin-bottom: 15px;
+            }}
+            .header-box h2 {{ margin: 0; color: #1f4e78; font-size: 18px; font-weight: 800; }}
+            .header-box p {{ margin: 4px 0 0 0; color: #475569; font-size: 12px; font-weight: 600; }}
+            table {{
+                width: 100%;
+                border-collapse: collapse;
+                margin-top: 10px;
+            }}
+            th {{
+                background-color: #1f4e78;
+                color: white;
+                padding: 10px;
+                border: 1px solid #000;
+                font-size: 14px;
+                font-weight: 700;
+                text-align: center;
+            }}
+            .total-row {{
+                background-color: #e2e8f0;
+                font-weight: 800;
+                font-size: 15px;
+            }}
+            .sign-section {{
+                margin-top: 30px;
+                display: flex;
+                justify-content: space-between;
+                padding: 0 30px;
+                page-break-inside: avoid;
+            }}
+            .sign-box {{ text-align: center; font-size: 12px; font-weight: 700; color: #1e293b; }}
+            .sign-line {{ margin-top: 30px; width: 140px; border-top: 1px dashed #64748b; }}
+        </style>
+    </head>
+    <body>
+        <div class="header-box">
+            <h2>{title_text}</h2>
+            <p>كشف تسليم واستلام مستحقات السائقين</p>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th style="width: 8%;">الرقم</th>
+                    <th style="width: 32%;">السائق</th>
+                    <th style="width: 15%;">عدد الرحلات</th>
+                    <th style="width: 20%;">المبلغ</th>
+                    <th style="width: 25%;">التوقيع</th>
+                </tr>
+            </thead>
+            <tbody>
+                {rows_html}
+                <tr class="total-row">
+                    <td colspan="2" style="padding: 10px; border: 1px solid #000; text-align: center;">الإجمالي الكلي</td>
+                    <td style="padding: 10px; border: 1px solid #000; text-align: center; color: #1f4e78;">{total_all_trips} رحلة</td>
+                    <td style="padding: 10px; border: 1px solid #000; text-align: center; color: #16a34a;">{total_all_fees:,.2f} ريال</td>
+                    <td style="padding: 10px; border: 1px solid #000; text-align: center;">-</td>
+                </tr>
+            </tbody>
+        </table>
+
+        <div class="sign-section">
+            <div class="sign-box">
+                <div>إعداد المحاسب</div>
+                <div class="sign-line"></div>
+            </div>
+            <div class="sign-box">
+                <div>المراجعة والتدقيق</div>
+                <div class="sign-line"></div>
+            </div>
+            <div class="sign-box">
+                <div>اعتماد الإدارة</div>
+                <div class="sign-line"></div>
+            </div>
+        </div>
+
+        <script>
+            window.onload = function() {{
+                window.print();
+            }};
+            window.onafterprint = function() {{
+                window.parent.document.querySelectorAll('iframe[height="0"]').forEach(el => el.remove());
+            }};
+        </script>
+    </body>
+    </html>
+    """
 
 st.sidebar.title("🚚 إدارة أسطول الرحلات")
+st.sidebar.caption(f"👤 مرحباً بك: **{st.session_state.get('user_name', 'المدير')}**")
+
+if st.sidebar.button("🔒 تسجيل الخروج", use_container_width=True):
+    st.session_state["logged_in"] = False
+    st.rerun()
+
 st.sidebar.markdown("---")
 
 def clear_active_actions():
-    st.session_state["edit_trip_id"] = None
+    st.session_state["selected_trip_id"] = None
     st.session_state["confirm_delete_id"] = None
     st.session_state["confirm_del_item"] = None
     st.session_state["editor_key_version"] = st.session_state.get("editor_key_version", 0) + 1
@@ -277,24 +846,58 @@ menu = st.sidebar.radio(
         "➕ إضافة رحلة جديدة",
         "📄 التقرير اليومي التلقائي",
         "🏢 تقارير الشركات",
+        "🏢 تقارير الشركات المفصلة",
         "🚚 تقارير السائقين",
         "📂 قاعدة البيانات الموحدة",
+        "🗑️ سلة المحذوفات",
         "⚙️ إدارة القوائم (إضافة/حذف)",
     ],
     on_change=clear_active_actions
 )
 
-# ---------------------------------------------------------
-# 1. لوحة التحكم الإحصائية
-# ---------------------------------------------------------
+AUTO_CONTAINER_GRID_CONFIG = {
+    "db_id": None,
+    "📋 تفاصيل الرحلة": st.column_config.CheckboxColumn("📋 تفاصيل الرحلة", help="اضغط لتحديد الرحلة وفتح تفاصيلها", default=False, width=105),
+    "الرقم": st.column_config.TextColumn("الرقم", width=55),
+    "اسم الشركة": st.column_config.TextColumn("اسم الشركة", width=140),
+    "اليوم": st.column_config.TextColumn("اليوم", width=70),
+    "التاريخ": st.column_config.DateColumn("التاريخ", format="DD/MM/YYYY", width=110),
+    "المخلفه": st.column_config.TextColumn("المخلفه", width=80),
+    "السائق": st.column_config.TextColumn("السائق", width=105),
+    "رقم اللوحة": st.column_config.TextColumn("رقم اللوحة", width=95),
+    "كمية المخلفات": st.column_config.TextColumn("كمية المخلفات", width=85),
+    "المعدة": st.column_config.TextColumn("المعدة", width=125),
+    "سعر الرحلة": st.column_config.TextColumn("سعر الرحلة", width=75),
+    "مبلغ السائق": st.column_config.TextColumn("مبلغ السائق", width=75),
+    "السند": st.column_config.TextColumn("السند", width=65),
+    "محطة الاتلاف": st.column_config.TextColumn("محطة الاتلاف", width=110),
+    "الملاحظات": st.column_config.TextColumn("الملاحظات", width=130),
+}
+
+raw_years = [y for y in df["السنة"].dropna().unique() if y != "غير محدد"]
+avail_years = ["الكل"] + sorted(raw_years, reverse=True)
+
 if menu == "📊 لوحة التحكم الإحصائية":
     st.title("📊 لوحة التحكم الشاملة لعمليات أسطول الرحلات")
     st.markdown("---")
 
-    avail_months_dash = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in df["الشهر"].dropna().unique()]
-    selected_dash_month = st.selectbox("🗓️ تصفية البيانات حسب الشهر:", avail_months_dash, key="dash_month_select")
+    col_yr, col_mo = st.columns(2)
+    with col_yr:
+        selected_dash_year = st.selectbox("📅 اختر العام:", avail_years, key="dash_year_select")
 
-    dash_df = df if selected_dash_month == "الكل" else df[df["الشهر"] == selected_dash_month]
+    if selected_dash_year != "الكل":
+        year_filtered_df = df[df["السنة"] == selected_dash_year]
+    else:
+        year_filtered_df = df
+
+    avail_months_dash = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in year_filtered_df["الشهر"].dropna().unique()]
+
+    with col_mo:
+        selected_dash_month = st.selectbox("🗓️ اختر الشهر:", avail_months_dash, key="dash_month_select")
+
+    dash_df = year_filtered_df.copy()
+    if selected_dash_month != "الكل":
+        dash_df = dash_df[dash_df["الشهر"] == selected_dash_month]
 
     st.markdown("---")
 
@@ -335,14 +938,16 @@ if menu == "📊 لوحة التحكم الإحصائية":
         st.subheader("📅 عدد الرحلات حسب الأشهر")
         monthly = dash_df["الشهر"].value_counts().reset_index()
         monthly.columns = ["الشهر", "عدد الرحلات"]
+        monthly["الشهر_عرض"] = monthly["الشهر"].apply(fix_ar_text)
+        
         fig_m = px.bar(
             monthly, 
-            x="الشهر", 
+            x="الشهر_عرض", 
             y="عدد الرحلات", 
             text_auto=True, 
             color="عدد الرحلات", 
             color_continuous_scale="Blues",
-            labels={"الشهر": "اسم الشهر", "عدد الرحلات": "عدد الرحلات"}
+            labels={"الشهر_عرض": "الشهر", "عدد الرحلات": "عدد الرحلات"}
         )
         fig_m.update_xaxes(type="category")
         st.plotly_chart(fig_m, use_container_width=True)
@@ -351,36 +956,62 @@ if menu == "📊 لوحة التحكم الإحصائية":
         st.subheader("♻️ توزيع أنواع المخلفات")
         waste = dash_df["المخلفه"].value_counts().reset_index()
         waste.columns = ["نوع المخلفة", "العدد"]
-        fig_w = px.pie(waste, names="نوع المخلفة", values="العدد", hole=0.3)
+        waste["نوع_المخلفة_عرض"] = waste["نوع المخلفة"].apply(fix_ar_text)
+        
+        fig_w = px.pie(waste, names="نوع_المخلفة_عرض", values="العدد", hole=0.3)
         st.plotly_chart(fig_w, use_container_width=True)
 
-    r2_c1, r2_c2 = st.columns(2)
-    with r2_c1:
-        st.subheader("🏢 توزيع جميع الشركات طلباً للرحلات")
-        comp = dash_df["اسم الشركة"].value_counts().reset_index()
-        comp.columns = ["الشركة", "عدد الرحلات"]
-        fig_c = px.bar(
-            comp, 
-            x="الشركة", 
-            y="عدد الرحلات", 
-            text_auto=True, 
-            color="عدد الرحلات", 
-            color_continuous_scale="Viridis",
-            labels={"الشركة": "اسم الشركة", "عدد الرحلات": "عدد الرحلات"}
-        )
-        fig_c.update_xaxes(categoryorder="total descending")
-        st.plotly_chart(fig_c, use_container_width=True)
+    st.markdown("---")
 
-    with r2_c2:
-        st.subheader("👨‍✈️ أكثر السائقين تنفيذ للرحلات")
-        driv = dash_df["السائق"].value_counts().head(10).reset_index()
-        driv.columns = ["السائق", "عدد الرحلات"]
-        fig_d = px.bar(driv, x="السائق", y="عدد الرحلات", text_auto=True, color="عدد الرحلات", color_continuous_scale="Teal")
-        st.plotly_chart(fig_d, use_container_width=True)
+    st.subheader("🏢 توزيع الرحلات حسب الشركات")
+    comp = dash_df["اسم الشركة"].value_counts().reset_index()
+    comp.columns = ["الشركة", "عدد الرحلات"]
+    comp["الشركة_عرض"] = comp["الشركة"].apply(fix_ar_text)
+    comp = comp.sort_values(by="عدد الرحلات", ascending=True)
 
-# ---------------------------------------------------------
-# 2. إضافة رحلة جديدة (مع إخلاء التلقائي للحقول بعد الحفظ)
-# ---------------------------------------------------------
+    chart_height = max(550, len(comp) * 28)
+
+    fig_c = px.bar(
+        comp, 
+        y="الشركة_عرض", 
+        x="عدد الرحلات", 
+        text="عدد الرحلات", 
+        orientation="h",
+        color="عدد الرحلات", 
+        color_continuous_scale="Viridis",
+        labels={"الشركة_عرض": "اسم الشركة", "عدد الرحلات": "عدد الرحلات"}
+    )
+    fig_c.update_traces(textposition='outside')
+    fig_c.update_layout(
+        height=chart_height,
+        margin=dict(l=220, r=40, t=20, b=40),
+        yaxis={'categoryorder': 'total ascending', 'title': 'اسم الشركة', 'automargin': True},
+        xaxis={'title': 'عدد الرحلات'}
+    )
+    st.plotly_chart(fig_c, use_container_width=True)
+
+    st.markdown("---")
+
+    st.subheader("👨‍✈️ أكثر السائقين تنفيذ للرحلات")
+    driv = dash_df["السائق"].value_counts().head(10).reset_index()
+    driv.columns = ["السائق", "عدد الرحلات"]
+    driv["السائق_عرض"] = driv["السائق"].apply(fix_ar_text)
+    
+    fig_d = px.bar(
+        driv, 
+        x="السائق_عرض", 
+        y="عدد الرحلات", 
+        text_auto=True, 
+        color="عدد الرحلات", 
+        color_continuous_scale="Teal",
+        labels={"السائق_عرض": "السائقين", "عدد الرحلات": "عدد الرحلات"}
+    )
+    fig_d.update_layout(
+        xaxis={'title': 'السائقين', 'automargin': True},
+        yaxis={'title': 'عدد الرحلات'}
+    )
+    st.plotly_chart(fig_d, use_container_width=True)
+
 elif menu == "➕ إضافة رحلة جديدة":
     st.title("➕ تسجيل رحلة جديدة في قاعدة البيانات")
     st.markdown("---")
@@ -404,7 +1035,6 @@ elif menu == "➕ إضافة رحلة جديدة":
     opt_equipments = ["اختر نوع المعدة..."] + equipments_list
     opt_stations = ["اختر محطة الاتلاف..."] + stations_list
 
-    # مفتاح ديناميكي للنموذج يُحدث تلقائياً لإخلاء جميع الحقول بعد الحفظ
     form_ver = st.session_state.get("add_form_version", 0)
 
     with st.form(f"add_trip_main_form_{form_ver}"):
@@ -435,6 +1065,8 @@ elif menu == "➕ إضافة رحلة جديدة":
         with col_s3:
             notes_input = st.text_input("الملاحظات:", placeholder="أي ملاحظات إضافية...")
 
+        manifest_file = st.file_uploader("📎 إرفاق صورة المانفست (Manifest):", type=["png", "jpg", "jpeg", "pdf"])
+
         submit_trip = st.form_submit_button("💾 حفظ الرحلة الجديدة")
 
         if submit_trip:
@@ -450,32 +1082,36 @@ elif menu == "➕ إضافة رحلة جديدة":
             if missing_fields:
                 st.error(f"⚠️ **تنبيه:** تعذر حفظ الرحلة! يرجى إكمال البيانات التالية: ({' - '.join(missing_fields)})")
             else:
+                saved_manifest_path = None
+                if manifest_file is not None:
+                    file_ext = os.path.splitext(manifest_file.name)[1]
+                    file_name = f"manifest_{next_id}_{int(time.time())}{file_ext}"
+                    saved_manifest_path = os.path.join(UPLOAD_FOLDER, file_name)
+                    with open(saved_manifest_path, "wb") as f:
+                        f.write(manifest_file.getbuffer())
+
                 conn = get_db_connection()
                 cursor = conn.cursor()
                 cursor.execute("""
-                    INSERT INTO trips (original_id, company, day, date, waste_type, driver, plate, quantity, equipment, amount, driver_fee, receipt, station, notes, month)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO trips (original_id, company, day, date, waste_type, driver, plate, quantity, equipment, amount, driver_fee, receipt, station, notes, month, is_deleted, manifest_image)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """, (
                     next_id, sanitize_text(company_input), sanitize_text(calculated_day), date_input.strftime("%d/%m/%Y"),
-                    sanitize_text(waste_input), sanitize_text(DRIVER_NAME_MAP.get(driver_input, driver_input)), sanitize_text(plate_input),
+                    sanitize_text(waste_input), sanitize_text(driver_input), sanitize_text(plate_input),
                     sanitize_text(quantity_input), sanitize_text(equipment_input), amount_input, driver_fee_input,
                     sanitize_text(receipt_input), sanitize_text(station_input),
                     sanitize_text(notes_input) if notes_input and sanitize_text(notes_input) else None,
-                    ARABIC_MONTHS[date_input.month]
+                    ARABIC_MONTHS[date_input.month], saved_manifest_path
                 ))
                 conn.commit()
                 conn.close()
 
-                # زيادة رقم الإصدار لإعادة تعيين النموذج وإخلاء كافة الحقول
                 st.session_state["add_form_version"] = form_ver + 1
 
                 st.toast("✅ تم إضافة الرحلة وحفظها بنجاح!", icon="🎉")
                 st.cache_data.clear()
                 st.rerun()
 
-# ---------------------------------------------------------
-# 3. التقرير اليومي التلقائي
-# ---------------------------------------------------------
 elif menu == "📄 التقرير اليومي التلقائي":
     st.title("📄 مولد تقرير العمليات اليومي التلقائي")
     st.markdown("---")
@@ -484,7 +1120,7 @@ elif menu == "📄 التقرير اليومي التلقائي":
     target_date_str = rep_date_input.strftime("%d/%m/%Y")
     arabic_day = ARABIC_DAYS.get(rep_date_input.strftime("%A"), "غير محدد")
 
-    daily_trips = df[(df["التاريخ"] == target_date_str) & (~df["اسم الشركة"].astype(str).str.strip().isin(EXCLUDED_COMPANIES))].copy()
+    daily_trips = df[(df["التاريخ_dt"].dt.strftime("%d/%m/%Y") == target_date_str) & (~df["اسم الشركة"].astype(str).str.strip().isin(EXCLUDED_COMPANIES))].copy()
     total_daily_trips = len(daily_trips)
 
     if rep_date_input == datetime.now().date():
@@ -526,30 +1162,35 @@ elif menu == "📄 التقرير اليومي التلقائي":
 عمليات شركة برق الشمال للخدمات البيئية...."""
         st.code(report_template, language="text")
 
-# ---------------------------------------------------------
-# 4. تقارير الشركات الشهري
-# ---------------------------------------------------------
 elif menu == "🏢 تقارير الشركات":
-    st.title("🏢 تقرير رحلات وعمليات الشركات الشهري")
+    st.title("🏢 تقرير رحلات وعمليات الشركات")
     st.markdown("---")
 
-    avail_months = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in df["الشهر"].dropna().unique()]
     avail_companies = ["الكل"] + companies_list
 
-    c_f1, c_f2 = st.columns(2)
+    c_f1, c_f2, c_f3 = st.columns(3)
     with c_f1:
-        selected_company = st.selectbox("اختر اسم الشركة:", avail_companies)
+        selected_company = st.selectbox("🏢 اختر اسم الشركة:", avail_companies)
     with c_f2:
-        selected_month = st.selectbox("اختر الشهر:", avail_months)
+        selected_comp_year = st.selectbox("📅 اختر العام:", avail_years, key="comp_year_select")
+
+    if selected_comp_year != "الكل":
+        comp_year_df = df[df["السنة"] == selected_comp_year]
+    else:
+        comp_year_df = df
+
+    avail_months_comp = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in comp_year_df["الشهر"].dropna().unique()]
+
+    with c_f3:
+        selected_month = st.selectbox("🗓️ اختر الشهر:", avail_months_comp, key="comp_month_select")
 
     filtered_df = df.copy()
     if selected_company != "الكل":
         filtered_df = filtered_df[filtered_df["اسم الشركة"] == selected_company]
+    if selected_comp_year != "الكل":
+        filtered_df = filtered_df[filtered_df["السنة"] == selected_comp_year]
     if selected_month != "الكل":
         filtered_df = filtered_df[filtered_df["الشهر"] == selected_month]
-
-    filtered_df = filtered_df.reset_index(drop=True)
-    filtered_df["الرقم"] = range(1, len(filtered_df) + 1)
 
     st.markdown("---")
     m1, m2 = st.columns(2)
@@ -569,6 +1210,17 @@ elif menu == "🏢 تقارير الشركات":
         """, unsafe_allow_html=True)
     st.markdown("---")
 
+    col_sort_btn, col_sort_space = st.columns([2, 5])
+    with col_sort_btn:
+        sort_label = "📅 التاريخ: من الأقدم للأحدث ⬆️" if st.session_state["sort_date_asc_comp"] else "📅 التاريخ: من الأحدث للأقدم ⬇️"
+        if st.button(sort_label, key="toggle_sort_comp", use_container_width=True):
+            st.session_state["sort_date_asc_comp"] = not st.session_state["sort_date_asc_comp"]
+            st.rerun()
+
+    filtered_df = filtered_df.sort_values(by="التاريخ_dt", ascending=st.session_state["sort_date_asc_comp"])
+    filtered_df = filtered_df.reset_index(drop=True)
+    filtered_df["الرقم"] = range(1, len(filtered_df) + 1)
+
     st.markdown("🎯 **تخصيص الحقول المطلوبة في التقرير والطباعة والتصدير:**")
     selected_cols = st.multiselect(
         "اختر الحقول التي ترغب بإظهارها وطباعتها وتصديرها فقط:",
@@ -579,84 +1231,251 @@ elif menu == "🏢 تقارير الشركات":
     if not selected_cols:
         st.warning("يرجى اختيار حقل واحد على الأقل للعرض والطباعة والتصدير.")
     else:
-        ordered_selected = [c for c in ALL_DISPLAY_COLUMNS if c in selected_cols]
-        st_display_cols = list(reversed([c for c in ALL_DISPLAY_COLUMNS if c in filtered_df.columns]))
+        ordered_selected = [c for c in REVERSED_ORDERED_COLS if c in selected_cols]
 
+        formatted_comp_df = format_df_for_grid(filtered_df[ordered_selected])
+        st.markdown('<div class="table-scroll-wrapper"><div class="table-scroll-inner">', unsafe_allow_html=True)
         st.dataframe(
-            filtered_df[st_display_cols],
-            use_container_width=True,
+            formatted_comp_df,
             hide_index=True,
+            height=480,
+            column_config=AUTO_CONTAINER_GRID_CONFIG
         )
+        st.markdown('</div></div>', unsafe_allow_html=True)
 
         col_p1, col_p2 = st.columns(2)
         with col_p1:
             btn_print_comp = st.button("🖨️ طباعة التقرير / حفظ كـ PDF", use_container_width=True)
             if btn_print_comp:
-                report_title = f"تقرير رحلات شركة: ({selected_company}) - شهر: ({selected_month})"
+                year_title = f"عام: {selected_comp_year}" if selected_comp_year != "الكل" else ""
+                report_title = f"تقرير رحلات شركة: ({selected_company}) - {year_title} - شهر: ({selected_month})"
                 print_code = generate_custom_print_html(filtered_df, ordered_selected, report_title)
-                st.components.v1.html(print_code, height=600, scrolling=True)
+                st.components.v1.html(print_code, height=0, scrolling=False)
 
         with col_p2:
             excel_data = convert_df_to_excel(filtered_df, ordered_selected)
             st.download_button(
                 label="📥 تصدير التقرير الحالي إلى Excel",
                 data=excel_data,
-                file_name=f"Company_Report_{selected_company}_{selected_month}.xlsx",
+                file_name=f"Company_Report_{selected_company}_{selected_comp_year}_{selected_month}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True
             )
 
-# ---------------------------------------------------------
-# 5. تقارير السائقين الشهري
-# ---------------------------------------------------------
-elif menu == "🚚 تقارير السائقين":
-    st.title("🚚 تقرير رحلات حركة السائقين الشهري")
+elif menu == "🏢 تقارير الشركات المفصلة":
+    st.title("🏢 تقارير الشركات المفصلة (الشركة / السنة / نوع المخلفة)")
     st.markdown("---")
 
-    avail_months = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in df["الشهر"].dropna().unique()]
-    avail_drivers = ["الكل"] + drivers_list
+    avail_companies = ["الكل"] + companies_list
+    avail_wastes_filter = ["الكل"] + wastes_list
 
-    d_f1, d_f2 = st.columns(2)
+    f1, f2, f3, f4 = st.columns(4)
+    with f1:
+        sel_comp = st.selectbox("🏢 الشركة:", avail_companies, key="detailed_comp")
+    with f2:
+        sel_year = st.selectbox("📅 السنة:", avail_years, key="detailed_year")
+    with f3:
+        sel_waste = st.selectbox("♻️ نوع المخلفة:", avail_wastes_filter, key="detailed_waste")
+
+    temp_filtered = df.copy()
+    if sel_comp != "الكل":
+        temp_filtered = temp_filtered[temp_filtered["اسم الشركة"] == sel_comp]
+    if sel_year != "الكل":
+        temp_filtered = temp_filtered[temp_filtered["السنة"] == sel_year]
+    if sel_waste != "الكل":
+        temp_filtered = temp_filtered[temp_filtered["المخلفه"] == sel_waste]
+
+    avail_months_detailed = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in temp_filtered["الشهر"].dropna().unique()]
+
+    with f4:
+        sel_month = st.selectbox("🗓️ الشهر (اختياري):", avail_months_detailed, key="detailed_month")
+
+    if sel_month != "الكل":
+        temp_filtered = temp_filtered[temp_filtered["الشهر"] == sel_month]
+
+    st.markdown("---")
+    m_c1, m_c2, m_c3 = st.columns(3)
+    with m_c1:
+        st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-title">🚚 إجمالي الرحلات المحددة</div>
+                <div class="metric-value">{len(temp_filtered):,} رحلة</div>
+            </div>
+        """, unsafe_allow_html=True)
+    with m_c2:
+        st.markdown(f"""
+            <div class="metric-card metric-card-green">
+                <div class="metric-title">💰 إجمالي إيرادات الرحلات</div>
+                <div class="metric-value">{temp_filtered['سعر_الرحلة_رقم'].sum():,.2f} ريال</div>
+            </div>
+        """, unsafe_allow_html=True)
+    with m_c3:
+        st.markdown(f"""
+            <div class="metric-card metric-card-orange">
+                <div class="metric-title">💳 إجمالي مستحقات السائقين</div>
+                <div class="metric-value">{temp_filtered['مبلغ_السائق_رقم'].sum():,.2f} ريال</div>
+            </div>
+        """, unsafe_allow_html=True)
+    st.markdown("---")
+
+    col_sort_btn_det, col_sort_space_det = st.columns([2, 5])
+    with col_sort_btn_det:
+        sort_label_det = "📅 التاريخ: من الأقدم للأحدث ⬆️" if st.session_state["sort_date_asc_det"] else "📅 التاريخ: من الأحدث للأقدم ⬇️"
+        if st.button(sort_label_det, key="toggle_sort_det", use_container_width=True):
+            st.session_state["sort_date_asc_det"] = not st.session_state["sort_date_asc_det"]
+            st.rerun()
+
+    temp_filtered = temp_filtered.sort_values(by="التاريخ_dt", ascending=st.session_state["sort_date_asc_det"])
+    temp_filtered = temp_filtered.reset_index(drop=True)
+    temp_filtered["الرقم"] = range(1, len(temp_filtered) + 1)
+
+    st.markdown("🎯 **تخصيص الحقول المطلوبة في التقرير المفصل:**")
+    selected_cols_det = st.multiselect(
+        "اختر الحقول التي ترغب بإظهارها وطباعتها وتصديرها:",
+        options=VALID_ALL_COLS,
+        default=VALID_ALL_COLS,
+        key="ms_detailed_comp",
+    )
+
+    if not selected_cols_det:
+        st.warning("يرجى اختيار حقل واحد على الأقل للعرض.")
+    else:
+        ordered_selected_det = [c for c in REVERSED_ORDERED_COLS if c in selected_cols_det]
+
+        formatted_det_df = format_df_for_grid(temp_filtered[ordered_selected_det])
+        st.markdown('<div class="table-scroll-wrapper"><div class="table-scroll-inner">', unsafe_allow_html=True)
+        st.dataframe(
+            formatted_det_df,
+            hide_index=True,
+            height=480,
+            column_config=AUTO_CONTAINER_GRID_CONFIG
+        )
+        st.markdown('</div></div>', unsafe_allow_html=True)
+
+        col_det_p1, col_det_p2 = st.columns(2)
+        with col_det_p1:
+            btn_print_det = st.button("🖨️ طباعة التقرير المفصل / حفظ كـ PDF", use_container_width=True)
+            if btn_print_det:
+                rep_title = f"تقرير مفصل لشركة: ({sel_comp}) - سنة: ({sel_year}) - مخلفات: ({sel_waste}) - شهر: ({sel_month})"
+                print_code_det = generate_custom_print_html(temp_filtered, ordered_selected_det, rep_title)
+                st.components.v1.html(print_code_det, height=0, scrolling=False)
+
+        with col_det_p2:
+            excel_data_det = convert_df_to_excel(temp_filtered, ordered_selected_det)
+            st.download_button(
+                label="📥 تصدير التقرير المفصل إلى Excel",
+                data=excel_data_det,
+                file_name=f"Detailed_Report_{sel_comp}_{sel_year}_{sel_waste}_{sel_month}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+
+elif menu == "🚚 تقارير السائقين":
+    st.title("🚚 تقرير رحلات حركة السائقين")
+    st.markdown("---")
+
+    avail_drivers = ["الكل"] + [d for d in drivers_list if d not in EXCLUDED_DRIVERS]
+
+    d_f1, d_f2, d_f3 = st.columns(3)
     with d_f1:
-        selected_driver = st.selectbox("اختر اسم السائق:", avail_drivers)
+        selected_driver = st.selectbox("🚚 اختر اسم السائق:", avail_drivers)
     with d_f2:
-        selected_month_d = st.selectbox("اختر الشهر:", avail_months)
+        selected_driver_year = st.selectbox("📅 اختر العام:", avail_years, key="driver_year_select")
+
+    if selected_driver_year != "الكل":
+        driver_year_df = df[df["السنة"] == selected_driver_year]
+    else:
+        driver_year_df = df
+
+    driver_year_df = driver_year_df[~driver_year_df["السائق"].isin(EXCLUDED_DRIVERS)]
+    avail_months_d = ["الكل"] + [m for m in list(ARABIC_MONTHS.values()) if m in driver_year_df["الشهر"].dropna().unique()]
+
+    with d_f3:
+        selected_month_d = st.selectbox("🗓️ اختر الشهر:", avail_months_d, key="driver_month_select")
 
     filtered_driv = df.copy()
+    filtered_driv = filtered_driv[~filtered_driv["السائق"].isin(EXCLUDED_DRIVERS)]
+
     if selected_driver != "الكل":
         filtered_driv = filtered_driv[filtered_driv["السائق"] == selected_driver]
+    if selected_driver_year != "الكل":
+        filtered_driv = filtered_driv[filtered_driv["السنة"] == selected_driver_year]
     if selected_month_d != "الكل":
         filtered_driv = filtered_driv[filtered_driv["الشهر"] == selected_month_d]
 
-    filtered_driv = filtered_driv.reset_index(drop=True)
-    filtered_driv["الرقم"] = range(1, len(filtered_driv) + 1)
+    total_driver_trips = len(filtered_driv)
+    total_trip_income = filtered_driv['سعر_الرحلة_رقم'].sum() if not filtered_driv.empty else 0.0
+    total_driver_payout = filtered_driv['مبلغ_السائق_رقم'].sum() if not filtered_driv.empty else 0.0
 
     st.markdown("---")
     s1, s2, s3 = st.columns(3)
     with s1:
         st.markdown(f"""
             <div class="metric-card">
-                <div class="metric-title">🚚 إجمالي عدد رحلات السائق</div>
-                <div class="metric-value">{len(filtered_driv):,} رحلة</div>
+                <div class="metric-title">🚚 إجمالي عدد رحلات السائقين</div>
+                <div class="metric-value">{total_driver_trips:,} رحلة</div>
             </div>
         """, unsafe_allow_html=True)
     with s2:
         st.markdown(f"""
             <div class="metric-card metric-card-green">
                 <div class="metric-title">💵 إجمالي إيرادات الرحلات</div>
-                <div class="metric-value">{filtered_driv['سعر_الرحلة_رقم'].sum():,.2f} ريال</div>
+                <div class="metric-value">{total_trip_income:,.2f} ريال</div>
             </div>
         """, unsafe_allow_html=True)
     with s3:
         st.markdown(f"""
             <div class="metric-card metric-card-orange">
-                <div class="metric-title">💳 إجمالي مستحقات السائق</div>
-                <div class="metric-value">{filtered_driv['مبلغ_السائق_رقم'].sum():,.2f} ريال</div>
+                <div class="metric-title">💳 إجمالي مستحقات السائقين</div>
+                <div class="metric-value">{total_driver_payout:,.2f} ريال</div>
             </div>
         """, unsafe_allow_html=True)
     st.markdown("---")
 
-    st.markdown("🎯 **تخصيص الحقول المطلوبة في التقرير والطباعة والتصدير:**")
+    col_sort_btn_drv, col_sort_space_drv = st.columns([2, 5])
+    with col_sort_btn_drv:
+        sort_label_drv = "📅 التاريخ: من الأقدم للأحدث ⬆️" if st.session_state["sort_date_asc_driver"] else "📅 التاريخ: من الأحدث للأقدم ⬇️"
+        if st.button(sort_label_drv, key="toggle_sort_driver", use_container_width=True):
+            st.session_state["sort_date_asc_driver"] = not st.session_state["sort_date_asc_driver"]
+            st.rerun()
+
+    filtered_driv = filtered_driv.sort_values(by=["السائق", "التاريخ_dt"], ascending=[True, st.session_state["sort_date_asc_driver"]])
+    filtered_driv = filtered_driv.reset_index(drop=True)
+    filtered_driv["الرقم"] = range(1, len(filtered_driv) + 1)
+
+    col_btn_simple, col_btn_grouped, col_btn_single, col_btn_excel = st.columns([1.4, 1.5, 1.1, 1])
+
+    with col_btn_simple:
+        btn_print_simple = st.button("📋 كشف مبسط للتوقيع / PDF", type="primary", use_container_width=True)
+        if btn_print_simple:
+            year_title_d = f"عام: {selected_driver_year}" if selected_driver_year != "الكل" else ""
+            rep_simple_title = f"كشف مستحقات السائقين - {year_title_d} - شهر: ({selected_month_d})"
+            simple_html_code = generate_drivers_summary_signature_pdf_html(filtered_driv, rep_simple_title)
+            st.components.v1.html(simple_html_code, height=0, scrolling=False)
+
+    with col_btn_grouped:
+        btn_print_grouped = st.button("📑 تقرير تفصيلي مجمع / PDF", use_container_width=True)
+        if btn_print_grouped:
+            year_title_d = f"عام: {selected_driver_year}" if selected_driver_year != "الكل" else ""
+            rep_grouped_title = f"تقرير حركة ومستحقات السائقين المجمع - {year_title_d} - شهر: ({selected_month_d})"
+            grouped_html_code = generate_drivers_grouped_pdf_html(filtered_driv, rep_grouped_title)
+            st.components.v1.html(grouped_html_code, height=0, scrolling=False)
+
+    with col_btn_single:
+        btn_print_driver = st.button("🖨️ طباعة الجدول / PDF", use_container_width=True)
+
+    with col_btn_excel:
+        excel_data_d = convert_df_to_excel(filtered_driv, REVERSED_ORDERED_COLS)
+        st.download_button(
+            label="📥 تصدير Excel",
+            data=excel_data_d,
+            file_name=f"Driver_Report_{selected_driver}_{selected_driver_year}_{selected_month_d}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+
+    st.markdown("---")
+    st.markdown("🎯 **تخصيص الحقول المطلوبة في التقرير والطباعة المباشرة:**")
     selected_cols_d = st.multiselect(
         "اختر الحقول التي ترغب بإظهارها وطباعتها وتصديرها فقط:",
         options=VALID_ALL_COLS,
@@ -667,45 +1486,64 @@ elif menu == "🚚 تقارير السائقين":
     if not selected_cols_d:
         st.warning("يرجى اختيار حقل واحد على الأقل للعرض والطباعة والتصدير.")
     else:
-        ordered_selected_d = [c for c in ALL_DISPLAY_COLUMNS if c in selected_cols_d]
-        st_display_cols_d = list(reversed([c for c in ALL_DISPLAY_COLUMNS if c in filtered_driv.columns]))
+        ordered_selected_d = [c for c in REVERSED_ORDERED_COLS if c in selected_cols_d]
 
+        formatted_driv_df = format_df_for_grid(filtered_driv[ordered_selected_d])
+        st.markdown('<div class="table-scroll-wrapper"><div class="table-scroll-inner">', unsafe_allow_html=True)
         st.dataframe(
-            filtered_driv[st_display_cols_d],
-            use_container_width=True,
+            formatted_driv_df,
             hide_index=True,
+            height=480,
+            column_config=AUTO_CONTAINER_GRID_CONFIG
         )
+        st.markdown('</div></div>', unsafe_allow_html=True)
 
-        col_d1, col_d2 = st.columns(2)
-        with col_d1:
-            btn_print_driver = st.button("🖨️ طباعة تقرير السائق / حفظ كـ PDF", use_container_width=True)
-            if btn_print_driver:
-                report_title = f"تقرير حركة السائق: ({selected_driver}) - شهر: ({selected_month_d})"
-                print_code = generate_custom_print_html(filtered_driv, ordered_selected_d, report_title)
-                st.components.v1.html(print_code, height=600, scrolling=True)
+        st.markdown(f"""
+            <div style="background-color: #f1f5f9; padding: 12px 18px; border-radius: 8px; border-right: 5px solid #1f4e78; margin-top: 10px; margin-bottom: 20px;">
+                <span style="font-size: 15px; font-weight: bold; color: #1f4e78;">📌 إجمالي الرحلات المعروضة: </span>
+                <span style="font-size: 16px; font-weight: 800; color: #0284c7;">{total_driver_trips:,} رحلة</span>
+                &nbsp;&nbsp;|&nbsp;&nbsp;
+                <span style="font-size: 15px; font-weight: bold; color: #1f4e78;">إجمالي مستحقات السائقين: </span>
+                <span style="font-size: 16px; font-weight: 800; color: #16a34a;">{total_driver_payout:,.2f} ريال</span>
+            </div>
+        """, unsafe_allow_html=True)
 
-        with col_d2:
-            excel_data_d = convert_df_to_excel(filtered_driv, ordered_selected_d)
-            st.download_button(
-                label="📥 تصدير تقرير السائق الحالي إلى Excel",
-                data=excel_data_d,
-                file_name=f"Driver_Report_{selected_driver}_{selected_month_d}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
+        if btn_print_driver:
+            year_title_d = f"عام: {selected_driver_year}" if selected_driver_year != "الكل" else ""
+            report_title = f"تقرير حركة السائق: ({selected_driver}) - {year_title_d} - شهر: ({selected_month_d})"
+            print_code = generate_custom_print_html(filtered_driv, ordered_selected_d, report_title)
+            st.components.v1.html(print_code, height=0, scrolling=False)
 
-# ---------------------------------------------------------
-# 6. قاعدة البيانات الموحدة
-# ---------------------------------------------------------
 elif menu == "📂 قاعدة البيانات الموحدة":
-    st.title("📂 قاعدة البيانات الموحدة لجميع الرحلات")
+    st.markdown("<h1 style='text-align: right !important; color: #1f4e78; margin-top: 0 !important; padding-top: 0 !important;'>📂 قاعدة البيانات الموحدة لجميع الرحلات</h1>", unsafe_allow_html=True)
     st.markdown("---")
 
-    col_s_box, col_s_btn = st.columns([3, 1])
+    valid_dates = df["التاريخ_dt"].dropna()
+    min_date = valid_dates.min().date() if not valid_dates.empty else datetime.now().date()
+    max_date = valid_dates.max().date() if not valid_dates.empty else datetime.now().date()
+
+    col_s_box, col_date_range, col_s_btn = st.columns([2, 2, 1])
+    
     with col_s_box:
         search_term = st.text_input("🔍 بحث سريع (شركة، سائق، لوحة...):")
-    
+
+    with col_date_range:
+        date_range = st.date_input(
+            "📅 تصفية حسب الفترة الزمنيّة (من - إلى):",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date,
+            key="db_date_range_filter"
+        )
+
     df_db_show = df.copy()
+
+    if isinstance(date_range, tuple) and len(date_range) == 2:
+        start_d, end_d = date_range
+        df_db_show = df_db_show[
+            (df_db_show["التاريخ_dt"].dt.date >= start_d) & 
+            (df_db_show["التاريخ_dt"].dt.date <= end_d)
+        ]
 
     if search_term and search_term.strip():
         mask = df_db_show[VALID_ALL_COLS].astype(str).apply(lambda row: row.str.contains(search_term, case=False)).any(axis=1)
@@ -713,148 +1551,317 @@ elif menu == "📂 قاعدة البيانات الموحدة":
 
     with col_s_btn:
         st.write("")
-        excel_db = convert_df_to_excel(df_db_show, ALL_DISPLAY_COLUMNS)
+        st.write("")
+        excel_db = convert_df_to_excel(df_db_show, REVERSED_ORDERED_COLS)
         st.download_button(
-            label="📥 تصدير البيانات المعروضة إلى Excel",
+            label="📥 تصدير البيانات إلى Excel",
             data=excel_db,
             file_name=f"Trips_Export_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
 
-    is_editing = ("edit_trip_id" in st.session_state and st.session_state["edit_trip_id"] is not None)
-    is_deleting = ("confirm_delete_id" in st.session_state and st.session_state["confirm_delete_id"] is not None)
+    st.markdown("---")
 
-    if is_editing:
-        trip_id = st.session_state["edit_trip_id"]
-        target_rows = df[df["الرقم"].astype(str) == str(trip_id)]
+    card_col1, card_col2, card_col3 = st.columns(3)
+    with card_col1:
+        st.markdown(f"""
+            <div class="metric-card">
+                <div class="metric-title">📋 عدد السجلات الحالية</div>
+                <div class="metric-value">{len(df_db_show):,} سجلاً</div>
+            </div>
+        """, unsafe_allow_html=True)
+    with card_col2:
+        st.markdown(f"""
+            <div class="metric-card metric-card-green">
+                <div class="metric-title">💰 إجمالي إيرادات السجلات المعروضة</div>
+                <div class="metric-value">{df_db_show['سعر_الرحلة_رقم'].sum():,.2f} ريال</div>
+            </div>
+        """, unsafe_allow_html=True)
+    with card_col3:
+        st.markdown(f"""
+            <div class="metric-card metric-card-orange">
+                <div class="metric-title">💳 إجمالي مستحقات السائقين</div>
+                <div class="metric-value">{df_db_show['مبلغ_السائق_رقم'].sum():,.2f} ريال</div>
+            </div>
+        """, unsafe_allow_html=True)
+
+    st.markdown("---")
+
+    col_sort_btn_db, col_sort_space_db = st.columns([2, 5])
+    with col_sort_btn_db:
+        sort_label_db = "📅 التاريخ: من الأقدم للأحدث ⬆️" if st.session_state["sort_date_asc_db"] else "📅 التاريخ: من الأحدث للأقدم ⬇️"
+        if st.button(sort_label_db, key="toggle_sort_db", use_container_width=True):
+            st.session_state["sort_date_asc_db"] = not st.session_state["sort_date_asc_db"]
+            st.rerun()
+
+    df_db_show = df_db_show.sort_values(by="التاريخ_dt", ascending=st.session_state["sort_date_asc_db"])
+    df_db_show = df_db_show.reset_index(drop=True)
+    df_db_show["الرقم"] = range(1, len(df_db_show) + 1)
+
+    is_viewing_details = ("selected_trip_id" in st.session_state and st.session_state["selected_trip_id"] is not None)
+
+    if is_viewing_details:
+        target_db_id = st.session_state["selected_trip_id"]
+        target_rows = df[df["db_id"].astype(str) == str(target_db_id)]
 
         if not target_rows.empty:
             row_data = target_rows.iloc[0]
-            st.warning(f"✏️ **تعديل بيانات الرحلة رقم ({trip_id}) لشركة: {row_data['اسم الشركة']}**")
 
-            curr_date_val = datetime.now()
-            if pd.notna(row_data.get("التاريخ")) and sanitize_text(row_data.get("التاريخ")):
-                try:
-                    curr_date_val = datetime.strptime(sanitize_text(row_data["التاريخ"]), "%d/%m/%Y")
-                except ValueError:
-                    pass
+            with st.container():
+                st.markdown(f"""
+                    <div style="background-color: #f8fafc; border: 2px solid #1f4e78; border-radius: 10px; padding: 15px 20px; margin-bottom: 20px; text-align: right !important; direction: rtl !important;">
+                        <h3 style="color: #1f4e78; margin: 0; text-align: right !important;">📋 تفاصيل الرحلة لشركة: {row_data['اسم الشركة']} (الرقم: {row_data['الرقم']})</h3>
+                    </div>
+                """, unsafe_allow_html=True)
 
-            with st.form(f"edit_form_{trip_id}"):
-                e_date_col1, e_date_col2 = st.columns(2)
-                with e_date_col1:
-                    e_date_input = st.date_input("📅 التاريخ:", value=curr_date_val)
-                
-                e_day_name_en = e_date_input.strftime("%A")
-                e_calculated_day = ARABIC_DAYS.get(e_day_name_en, "غير محدد")
-                
-                with e_date_col2:
-                    st.text_input("📆 اليوم (يتغير تلقائياً):", value=e_calculated_day, disabled=True)
+                curr_date_val = datetime.now()
+                if pd.notna(row_data.get("التاريخ_dt")):
+                    curr_date_val = row_data["التاريخ_dt"]
 
-                e_col1, e_col2, e_col3 = st.columns(3)
-                with e_col1:
-                    e_comp = st.selectbox("اسم الشركة:", companies_list, index=companies_list.index(sanitize_text(row_data["اسم الشركة"])) if sanitize_text(row_data["اسم الشركة"]) in companies_list else 0)
-                    e_driver = st.selectbox("السائق:", drivers_list, index=drivers_list.index(sanitize_text(row_data["السائق"])) if sanitize_text(row_data["السائق"]) in drivers_list else 0)
-                    e_waste = st.selectbox("نوع المخلفة:", wastes_list, index=wastes_list.index(sanitize_text(row_data["المخلفه"])) if sanitize_text(row_data["المخلفه"]) in wastes_list else 0)
-                with e_col2:
-                    e_plate = st.selectbox("رقم اللوحة:", plates_list, index=plates_list.index(sanitize_text(row_data["رقم اللوحة"])) if sanitize_text(row_data["رقم اللوحة"]) in plates_list else 0)
-                    e_qty = st.text_input("الكمية:", value=sanitize_text(row_data["كمية المخلفات"]))
-                    e_equip = st.selectbox("المعدة:", equipments_list, index=equipments_list.index(sanitize_text(row_data["المعدة"])) if sanitize_text(row_data["المعدة"]) in equipments_list else 0)
-                with e_col3:
-                    e_amount = st.number_input("سعر الرحلة (ريال):", min_value=0.0, value=parse_num(row_data["سعر الرحلة"], 0.0), step=50.0)
-                    e_driver_fee = st.number_input("مبلغ السائق (ريال):", min_value=0.0, value=parse_num(row_data["مبلغ السائق"], 15.0), step=5.0)
-                    e_receipt = st.text_input("السند:", value=sanitize_text(row_data["السند"]))
-                    e_station = st.selectbox("محطة الاتلاف:", stations_list, index=stations_list.index(sanitize_text(row_data["محطة الاتلاف"])) if sanitize_text(row_data["محطة الاتلاف"]) in stations_list else 0)
+                with st.form(f"details_trip_form_{target_db_id}"):
+                    e_date_col1, e_date_col2 = st.columns(2)
+                    with e_date_col1:
+                        e_date_input = st.date_input("📅 التاريخ:", value=curr_date_val)
+                    
+                    e_day_name_en = e_date_input.strftime("%A")
+                    e_calculated_day = ARABIC_DAYS.get(e_day_name_en, "غير محدد")
+                    
+                    with e_date_col2:
+                        st.text_input("📆 اليوم (يتغير تلقائياً):", value=e_calculated_day, disabled=True)
 
-                e_notes = st.text_input("الملاحظات:", value=sanitize_text(row_data["الملاحظات"]))
+                    e_col1, e_col2, e_col3 = st.columns(3)
+                    with e_col1:
+                        e_comp = st.selectbox("اسم الشركة:", companies_list, index=companies_list.index(sanitize_text(row_data["اسم الشركة"])) if sanitize_text(row_data["اسم الشركة"]) in companies_list else 0)
+                        e_driver = st.selectbox("السائق:", drivers_list, index=drivers_list.index(sanitize_text(row_data["السائق"])) if sanitize_text(row_data["السائق"]) in drivers_list else 0)
+                        
+                        curr_waste = sanitize_text(row_data["المخلفه"])
+                        if curr_waste == "عامه":
+                            curr_waste = "عامة"
+                        w_index = wastes_list.index(curr_waste) if curr_waste in wastes_list else 0
+                        e_waste = st.selectbox("نوع المخلفة:", wastes_list, index=w_index)
+                    with e_col2:
+                        e_plate = st.selectbox("رقم اللوحة:", plates_list, index=plates_list.index(sanitize_text(row_data["رقم اللوحة"])) if sanitize_text(row_data["رقم اللوحة"]) in plates_list else 0)
+                        e_qty = st.text_input("الكمية:", value=sanitize_text(row_data["كمية المخلفات"]))
+                        e_equip = st.selectbox("المعدة:", equipments_list, index=equipments_list.index(sanitize_text(row_data["المعدة"])) if sanitize_text(row_data["المعدة"]) in equipments_list else 0)
+                    with e_col3:
+                        e_amount = st.number_input("سعر الرحلة (ريال):", min_value=0.0, value=parse_num(row_data["سعر الرحلة"], 0.0), step=50.0)
+                        e_driver_fee = st.number_input("مبلغ السائق (ريال):", min_value=0.0, value=parse_num(row_data["مبلغ السائق"], 15.0), step=5.0)
+                        e_receipt = st.text_input("السند:", value=sanitize_text(row_data["السند"]))
+                        e_station = st.selectbox("محطة الاتلاف:", stations_list, index=stations_list.index(sanitize_text(row_data["محطة الاتلاف"])) if sanitize_text(row_data["محطة الاتلاف"]) in stations_list else 0)
 
-                b_save, b_cancel = st.columns(2)
-                submit_edit = b_save.form_submit_button("💾 حفظ التعديلات")
-                cancel_edit = b_cancel.form_submit_button("❌ إلغاء والتراجع")
+                    e_notes = st.text_input("الملاحظات:", value=sanitize_text(row_data["الملاحظات"]))
 
-                if submit_edit:
-                    formatted_e_date = e_date_input.strftime("%d/%m/%Y")
-                    extracted_e_month = ARABIC_MONTHS[e_date_input.month]
+                    new_manifest_upload = st.file_uploader("📎 استبدال أو رفع صورة مانفست جديدة:", type=["png", "jpg", "jpeg", "pdf"], key=f"up_dt_{target_db_id}")
 
-                    conn = get_db_connection()
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        UPDATE trips SET 
-                        company=?, day=?, date=?, waste_type=?, driver=?, plate=?, quantity=?, equipment=?, amount=?, driver_fee=?, receipt=?, station=?, notes=?, month=?
-                        WHERE id=? OR original_id=?
-                    """, (
-                        sanitize_text(e_comp), sanitize_text(e_calculated_day), formatted_e_date, sanitize_text(e_waste), sanitize_text(DRIVER_NAME_MAP.get(e_driver, e_driver)),
-                        sanitize_text(e_plate), sanitize_text(e_qty), sanitize_text(e_equip), e_amount, e_driver_fee, sanitize_text(e_receipt), sanitize_text(e_station),
-                        sanitize_text(e_notes) if e_notes else None, extracted_e_month, trip_id, trip_id
-                    ))
-                    conn.commit()
-                    conn.close()
+                    btn_c1, btn_c2 = st.columns(2)
+                    submit_edit = btn_c1.form_submit_button("💾 حفظ تعديلات الرحلة", use_container_width=True)
+                    close_details = btn_c2.form_submit_button("❌ إغلاق نافذة التفاصيل", use_container_width=True)
 
-                    clear_active_actions()
-                    st.toast("✅ تم حفظ التعديلات بنجاح!", icon="💾")
-                    st.cache_data.clear()
-                    st.rerun()
+                    if submit_edit:
+                        formatted_e_date = e_date_input.strftime("%d/%m/%Y")
+                        extracted_e_month = ARABIC_MONTHS[e_date_input.month]
+                        final_manifest_path = row_data.get("manifest_image")
 
-                if cancel_edit:
-                    clear_active_actions()
-                    st.rerun()
+                        if new_manifest_upload is not None:
+                            file_ext = os.path.splitext(new_manifest_upload.name)[1]
+                            file_name = f"manifest_{target_db_id}_{int(time.time())}{file_ext}"
+                            final_manifest_path = os.path.join(UPLOAD_FOLDER, file_name)
+                            with open(final_manifest_path, "wb") as f:
+                                f.write(new_manifest_upload.getbuffer())
+
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        cursor.execute("""
+                            UPDATE trips SET 
+                            company=?, day=?, date=?, waste_type=?, driver=?, plate=?, quantity=?, equipment=?, amount=?, driver_fee=?, receipt=?, station=?, notes=?, month=?, manifest_image=?
+                            WHERE id=?
+                        """, (
+                            sanitize_text(e_comp), sanitize_text(e_calculated_day), formatted_e_date, sanitize_text(e_waste), sanitize_text(e_driver),
+                            sanitize_text(e_plate), sanitize_text(e_qty), sanitize_text(e_equip), e_amount, e_driver_fee, sanitize_text(e_receipt), sanitize_text(e_station),
+                            sanitize_text(e_notes) if e_notes else None, extracted_e_month, final_manifest_path, target_db_id
+                        ))
+                        conn.commit()
+                        conn.close()
+
+                        clear_active_actions()
+                        st.toast("✅ تم حفظ تعديلات الرحلة بنجاح!", icon="💾")
+                        st.cache_data.clear()
+                        st.rerun()
+
+                    if close_details:
+                        clear_active_actions()
+                        st.rerun()
+
+                st.markdown("---")
+
+                real_manifest_path = resolve_file_path(row_data.get("manifest_image"))
+
+                if real_manifest_path:
+                    try:
+                        with open(real_manifest_path, "rb") as mf:
+                            file_bytes = mf.read()
+                        
+                        is_pdf = real_manifest_path.lower().endswith(".pdf")
+                        m_mime = "application/pdf" if is_pdf else "image/jpeg"
+                        b64_file = base64.b64encode(file_bytes).decode("utf-8")
+                        data_url = f"data:{m_mime};base64,{b64_file}"
+
+                        st.markdown("<h5 style='text-align: right !important; color: #1f4e78;'>📎 مستند المانفست المرفق:</h5>", unsafe_allow_html=True)
+                        
+                        st.markdown(
+                            f'<div style="text-align: right !important;"><a href="{data_url}" target="_blank" style="display:inline-block; padding:8px 18px; background-color:#1f4e78; color:white; text-decoration:none; border-radius:6px; font-weight:bold; margin-bottom:12px;">🔗 فتح المانفست في علامة تبويب جديدة</a></div>',
+                            unsafe_allow_html=True
+                        )
+
+                        if is_pdf:
+                            pdf_display = f'<iframe src="{data_url}" width="100%" height="600" style="border:1px solid #cbd5e1; border-radius:8px;"></iframe>'
+                            st.markdown(pdf_display, unsafe_allow_html=True)
+                        else:
+                            st.image(file_bytes, caption="معاينة المانفست المرفق", width=550)
+                    except Exception as err:
+                        st.error(f"حدث خطأ أثناء فتح الملف: {err}")
+                else:
+                    st.info("ℹ️ لا يوجد مانفست مرفق لهذه الرحلة حالياً. يمكنك رفع ملف جديد أعلاه.")
+
+                st.markdown("---")
+
+                del_c1, del_c2 = st.columns([1.5, 4])
+                with del_c1:
+                    if st.button("🗑️ نقل هذه الرحلة إلى سلة المحذوفات", type="secondary", use_container_width=True):
+                        st.session_state["confirm_delete_id"] = str(target_db_id)
+
+                if st.session_state.get("confirm_delete_id") == str(target_db_id):
+                    st.warning("⚠️ هل أنت متأكد من رغبتك في نقل هذه الرحلة إلى سلة المحذوفات؟")
+                    col_del_y, col_del_n = st.columns(2)
+                    if col_del_y.button("✅ نعم، تأكيد النقل إلى السلة"):
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        cursor.execute("UPDATE trips SET is_deleted=1 WHERE id=?", (target_db_id,))
+                        conn.commit()
+                        conn.close()
+
+                        clear_active_actions()
+                        st.toast("🗑️ تم نقل الرحلة إلى سلة المحذوفات بنجاح!", icon="📥")
+                        st.cache_data.clear()
+                        st.rerun()
+
+                    if col_del_n.button("❌ تراجع وإلغاء الحذف"):
+                        st.session_state["confirm_delete_id"] = None
+                        st.rerun()
+                st.markdown("---")
         else:
             clear_active_actions()
 
-    elif is_deleting:
-        del_id = st.session_state["confirm_delete_id"]
-        st.error(f"🚨 **تنبيه:** هل أنت أصلًا برغبتك متأكد من حذف الرحلة رقم ({del_id}) نهائياً؟")
-        col_yes, col_no = st.columns(2)
-        if col_yes.button("✅ نعم، تأكيد الحذف النهائي"):
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM trips WHERE id=? OR original_id=?", (del_id, del_id))
-            conn.commit()
-            conn.close()
+    else:
+        df_db_show["📋 تفاصيل الرحلة"] = False
 
-            clear_active_actions()
-            st.toast(f"✅ تم حذف الرحلة رقم ({del_id}) بنجاح!", icon="🗑️")
-            st.cache_data.clear()
-            st.rerun()
-        
-        if col_no.button("❌ إلغاء والتراجع"):
-            clear_active_actions()
-            st.rerun()
-
-    if not is_editing and not is_deleting:
-        df_db_show["✏️ تعديل"] = False
-        df_db_show["🗑️ حذف"] = False
-
-        st_display_db = ["✏️ تعديل", "🗑️ حذف"] + list(reversed(VALID_ALL_COLS))
+        st_display_db = ["db_id", "📋 تفاصيل الرحلة"] + REVERSED_ORDERED_COLS
 
         editor_key = f"data_editor_db_{st.session_state.get('editor_key_version', 0)}"
 
+        formatted_db_df = format_df_for_grid(df_db_show[st_display_db])
+
+        st.markdown('<div class="table-scroll-wrapper"><div class="table-scroll-inner">', unsafe_allow_html=True)
         edited_db = st.data_editor(
-            df_db_show[st_display_db],
-            use_container_width=True,
+            formatted_db_df,
             hide_index=True,
+            height=480,
             key=editor_key,
-            column_config={
-                "✏️ تعديل": st.column_config.CheckboxColumn("✏️ تعديل", default=False),
-                "🗑️ حذف": st.column_config.CheckboxColumn("🗑️ حذف", default=False),
-            },
-            disabled=VALID_ALL_COLS
+            column_config=AUTO_CONTAINER_GRID_CONFIG,
+            disabled=REVERSED_ORDERED_COLS
         )
+        st.markdown('</div></div>', unsafe_allow_html=True)
 
-        edited_rows = edited_db[edited_db["✏️ تعديل"] == True]
-        deleted_rows = edited_db[edited_db["🗑️ حذف"] == True]
+        selected_rows = edited_db[edited_db["📋 تفاصيل الرحلة"] == True]
 
-        if not edited_rows.empty:
-            st.session_state["edit_trip_id"] = str(edited_rows.iloc[0]["الرقم"])
+        if not selected_rows.empty:
+            st.session_state["selected_trip_id"] = str(selected_rows.iloc[0]["db_id"])
             st.rerun()
 
-        if not deleted_rows.empty:
-            st.session_state["confirm_delete_id"] = str(deleted_rows.iloc[0]["الرقم"])
+elif menu == "🗑️ سلة المحذوفات":
+    st.title("🗑️ سلة المحذوفات (استرداد وحذف نهائي)")
+    st.markdown("---")
+
+    if trash_df.empty:
+        st.info("✨ سلة المحذوفات فارغة حالياً! لا توجد سجلات محذوفة.")
+    else:
+        st.warning(f"📋 يوجد حالياً **({len(trash_df)})** سجلات داخل سلة المحذوفات.")
+
+        col_t1, col_t2 = st.columns([2, 6])
+        with col_t1:
+            if st.button("🧹 إفراغ سلة المحذوفات بالكامل", type="primary", use_container_width=True):
+                st.session_state["confirm_empty_trash"] = True
+
+        if st.session_state.get("confirm_empty_trash", False):
+            st.error("🚨 **تنبيه هام:** هل أنت متأكد من حذف جميع العناصر الموجودة بالسلة **نهائياً**؟ لا يمكن التراجع عن هذه الخطوة.")
+            c_tr_yes, c_tr_no = st.columns(2)
+            if c_tr_yes.button("✅ نعم، إفراغ السلة نهائياً"):
+                conn = get_db_connection()
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM trips WHERE is_deleted=1")
+                conn.commit()
+                conn.close()
+
+                st.session_state["confirm_empty_trash"] = False
+                st.toast("🔥 تم إفراغ سلة المحذوفات بنجاح!", icon="💥")
+                st.cache_data.clear()
+                st.rerun()
+
+            if c_tr_no.button("❌ إلغاء والتراجع"):
+                st.session_state["confirm_empty_trash"] = False
+                st.rerun()
+
+        st.markdown("---")
+
+        trash_df["🔄 استرداد"] = False
+        trash_df["❌ حذف نهائي"] = False
+
+        st_display_trash = ["db_id", "🔄 استرداد", "❌ حذف نهائي"] + REVERSED_ORDERED_COLS
+
+        trash_editor_key = f"trash_data_editor_{st.session_state.get('trash_key_ver', 0)}"
+
+        formatted_trash_df = format_df_for_grid(trash_df[st_display_trash])
+        st.markdown('<div class="table-scroll-wrapper"><div class="table-scroll-inner">', unsafe_allow_html=True)
+        edited_trash = st.data_editor(
+            formatted_trash_df,
+            hide_index=True,
+            height=480,
+            key=trash_editor_key,
+            column_config=AUTO_CONTAINER_GRID_CONFIG,
+            disabled=REVERSED_ORDERED_COLS
+        )
+        st.markdown('</div></div>', unsafe_allow_html=True)
+
+        restore_rows = edited_trash[edited_trash["🔄 استرداد"] == True]
+        perm_del_rows = edited_trash[edited_trash["❌ حذف نهائي"] == True]
+
+        if not restore_rows.empty:
+            res_id = str(restore_rows.iloc[0]["db_id"]).replace("\u200F", "").strip()
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("UPDATE trips SET is_deleted=0 WHERE id=?", (res_id,))
+            conn.commit()
+            conn.close()
+
+            st.session_state["trash_key_ver"] = st.session_state.get("trash_key_ver", 0) + 1
+            st.toast("✅ تم استرداد السجل وإعادته لقاعدة البيانات الموحدة بنجاح!", icon="🔄")
+            st.cache_data.clear()
             st.rerun()
 
-# ---------------------------------------------------------
-# 7. إدارة القوائم المنسدلة
-# ---------------------------------------------------------
+        if not perm_del_rows.empty:
+            perm_id = str(perm_del_rows.iloc[0]["db_id"]).replace("\u200F", "").strip()
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM trips WHERE id=?", (perm_id,))
+            conn.commit()
+            conn.close()
+
+            st.session_state["trash_key_ver"] = st.session_state.get("trash_key_ver", 0) + 1
+            st.toast("🔥 تم حذف السجل نهائياً من قاعدة البيانات!", icon="🗑️")
+            st.cache_data.clear()
+            st.rerun()
+
 elif menu == "⚙️ إدارة القوائم (إضافة/حذف)":
     st.title("⚙️ إدارة القوائم المنسدلة (شركة / نفايات / سائق / معدة / مردم / سيارة)")
     st.markdown("---")
@@ -884,12 +1891,16 @@ elif menu == "⚙️ إدارة القوائم (إضافة/حذف)":
         with c2:
             st.subheader("♻️ نوع نفايات")
             new_waste = st.text_input("نوع النفايات:", key="nw")
-            if st.button("حفظ النفايات"): add_item_to_db("wastes", new_waste)
+            if st.button("حفظ النفايات"): 
+                cleaned_w = sanitize_text(new_waste)
+                if cleaned_w == "عامه":
+                    cleaned_w = "عامة"
+                add_item_to_db("wastes", cleaned_w)
 
         with c3:
             st.subheader("🚚 سائق جديد")
             new_driv = st.text_input("اسم السائق:", key="nd")
-            if st.button("حفظ السائق"): add_item_to_db("drivers", DRIVER_NAME_MAP.get(sanitize_text(new_driv), sanitize_text(new_driv)))
+            if st.button("حفظ السائق"): add_item_to_db("drivers", sanitize_text(new_driv))
 
         with c4:
             st.subheader("🚜 معدة جديدة")
