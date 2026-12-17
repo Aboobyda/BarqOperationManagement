@@ -154,12 +154,6 @@ USERS_DB = {
 if "logged_in" not in st.session_state:
     st.session_state["logged_in"] = False
 
-if "lock_time" not in st.session_state:
-    st.session_state["lock_time"] = datetime(2026, 12, 15, 15, 28)
-
-if "session_locked" not in st.session_state:
-    st.session_state["session_locked"] = False
-
 if "sort_date_asc_db" not in st.session_state:
     st.session_state["sort_date_asc_db"] = False
 
@@ -171,10 +165,6 @@ if "sort_date_asc_det" not in st.session_state:
 
 if "sort_date_asc_driver" not in st.session_state:
     st.session_state["sort_date_asc_driver"] = False
-
-def check_system_lock():
-    if datetime.now() >= st.session_state["lock_time"]:
-        st.session_state["session_locked"] = True
 
 def show_login_page():
     st.markdown("<br>", unsafe_allow_html=True)
@@ -210,23 +200,6 @@ def show_login_page():
                     st.rerun()
                 else:
                     st.error("❌ اسم المستخدم أو كلمة المرور غير صحيحة!")
-
-def show_lock_screen():
-    st.markdown("<br><br><br>", unsafe_allow_html=True)
-    c1, c2, c3 = st.columns([1, 2, 1])
-    with c2:
-        st.markdown("""
-            <div style='background-color: #fef2f2; border: 2px solid #dc2626; border-radius: 12px; padding: 35px 25px; text-align: center !important; box-shadow: 0 6px 18px rgba(220,38,38,0.12);'>
-                <h1 style='color: #dc2626; font-size: 28px; margin-bottom: 12px; text-align: center !important;'>⛔ تم قفل النظام لعدم سداد المبالغ المستحقة</h1>
-                <p style='color: #7f1d1d; font-size: 18px; font-weight: bold; margin: 0; text-align: center !important;'>الرجاء الاتصال بالدعم الفني على الرقم <span dir="ltr">0564423461</span></p>
-            </div>
-        """, unsafe_allow_html=True)
-
-check_system_lock()
-
-if st.session_state["session_locked"]:
-    show_lock_screen()
-    st.stop()
 
 if not st.session_state["logged_in"]:
     show_login_page()
